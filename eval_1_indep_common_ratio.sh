@@ -11,9 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 USER="ubuntu"
-SSH_KEY="/home/ubuntu/.ssh/tani.pem"
-REMOTE_DIR="/home/ubuntu/woc"
-BINARY="woc"
+SSH_KEY="/home/tkt/.ssh/tani.pem"
+REMOTE_DIR="/home/ubuntu/epaxos"
+BINARY="epaxos"
 CONFIG_PATH="${REMOTE_DIR}/config/cluster_hetero_5n_2s3w.conf"
 LOG_DIR="${REMOTE_DIR}/logs"
 EVAL_DIR="${REMOTE_DIR}/eval"
@@ -24,25 +24,25 @@ RUN_DIR="${RESULT_ROOT}/${RUN_TS}"
 RUNTIME=30  # 30 seconds per test
 NUM_SERVERS=5
 NUM_CLIENTS=2
-THRESHOLD=1
+THRESHOLD=2
 BATCHSIZE=1
 PIPELINE_MODE=true
 MAX_INFLIGHT=5
 MONGO_CLIENT_POOL=16
 LOG_LEVEL="info"
 
-# 5-Node Cluster: 2 Strong (c16) + 3 Weak (c4)
+# 5-Node Cluster
 SERVER_IPS=(
-"192.168.73.159"
-"192.168.73.84"
-"192.168.73.69"
-"192.168.73.235"
-"192.168.73.194"
+"192.168.73.93"
+"192.168.73.107"
+"192.168.73.79"
+"192.168.73.183"
+"192.168.73.211"
 )
 
 CLIENT_HOST_IPS=(
-"192.168.73.218"
-"192.168.73.219"
+"192.168.73.11"
+"192.168.73.234"
 )
 
 WORKLOAD="a"
@@ -94,6 +94,7 @@ wait_for_mongo_ready() {
     done
 
     echo "  Warning: MongoDB readiness timed out on $label ($host)"
+    remote_exec "$host" "cat $LOG_DIR/mongod.log | tail -n 20"
     return 1
 }
 
@@ -104,7 +105,7 @@ start_mongo_cluster() {
     echo "  Starting MongoDB on all servers..."
     for i in "${!SERVER_IPS[@]}"; do
         ip="${SERVER_IPS[$i]}"
-        remote_exec "$ip" "pkill -f mongod 2>/dev/null || true; rm -f '$REMOTE_DIR/mongodb_data/mongod.lock' '$REMOTE_DIR/mongodb_data/WiredTiger.lock' '$LOG_DIR/mongod.log' 2>/dev/null || true; mkdir -p '$REMOTE_DIR/mongodb_data' '$LOG_DIR'; nohup mongod --port 27017 --replSet wocrs --dbpath '$REMOTE_DIR/mongodb_data' --bind_ip 0.0.0.0 --logpath '$LOG_DIR/mongod.log' --logappend > '$LOG_DIR/mongod.out' 2>&1 &"
+        remote_exec "$ip" "pkill -x mongod 2>/dev/null || true; for _ in \$(seq 30); do pgrep -x mongod >/dev/null 2>&1 || break; sleep 1; done; rm -f '$REMOTE_DIR/mongodb_data/mongod.lock' '$REMOTE_DIR/mongodb_data/WiredTiger.lock' '$LOG_DIR/mongod.log' 2>/dev/null || true; mkdir -p '$REMOTE_DIR/mongodb_data' '$LOG_DIR'; nohup mongod --port 27017 --replSet epaxosrs --dbpath '$REMOTE_DIR/mongodb_data' --bind_ip 0.0.0.0 --logpath '$LOG_DIR/mongod.log' --logappend </dev/null > '$LOG_DIR/mongod.out' 2>&1 & sleep 1"
     done
 
     for i in "${!SERVER_IPS[@]}"; do
@@ -114,7 +115,7 @@ start_mongo_cluster() {
 
 init_replica_set() {
     echo "  Initializing MongoDB replica set..."
-    remote_exec "${SERVER_IPS[0]}" "mongosh --eval \"rs.initiate({ _id: 'wocrs', members: [ {_id: 0, host: '${SERVER_IPS[0]}:27017'}, {_id: 1, host: '${SERVER_IPS[1]}:27017'}, {_id: 2, host: '${SERVER_IPS[2]}:27017'}, {_id: 3, host: '${SERVER_IPS[3]}:27017'}, {_id: 4, host: '${SERVER_IPS[4]}:27017'} ] })\" >/dev/null 2>&1 || true"
+    remote_exec "${SERVER_IPS[0]}" "mongosh --eval \"rs.initiate({ _id: 'epaxosrs', members: [ {_id: 0, host: '${SERVER_IPS[0]}:27017'}, {_id: 1, host: '${SERVER_IPS[1]}:27017'}, {_id: 2, host: '${SERVER_IPS[2]}:27017'}, {_id: 3, host: '${SERVER_IPS[3]}:27017'}, {_id: 4, host: '${SERVER_IPS[4]}:27017'} ] })\" >/dev/null 2>&1 || true"
 
     for attempt in $(seq 1 30); do
         if remote_exec "${SERVER_IPS[0]}" "mongosh --quiet --eval 'db.adminCommand({ ping: 1 })' >/dev/null 2>&1"; then
@@ -128,7 +129,7 @@ init_replica_set() {
 }
 
 build_and_distribute() {
-    echo "  Building WOC binary..."
+    echo "  Building EPaxos binary..."
     go build -o "$BINARY"
     
     echo "  Distributing to all nodes..."
@@ -187,34 +188,50 @@ start_workload_nodes() {
     local indep=$1
     local common=$2
 
-    echo "  Starting WOC servers..."
+    echo "  Starting EPaxos servers..."
     for i in "${!SERVER_IPS[@]}"; do
         ip="${SERVER_IPS[$i]}"
-        remote_exec "$ip" "pkill -f 'woc.*-path' 2>/dev/null || true; nohup '$REMOTE_DIR/$BINARY' -id=$i -path='$CONFIG_PATH' -et=1 -n=$NUM_SERVERS -t=$THRESHOLD -b=$BATCHSIZE -mode=1 -mcli=$MONGO_CLIENT_POOL -mload='$WORKLOAD' -bcomp=object-specific -indep=$indep -common=$common -pipeline=$PIPELINE_MODE -maxinflight=$MAX_INFLIGHT -log=$LOG_LEVEL -ep=true -role=0 > '$LOG_DIR/server_${i}_indep_${indep}_common_${common}.log' 2>&1 &"
+        remote_exec "$ip" "pkill -x epaxos 2>/dev/null || true; rm -rf '$EVAL_DIR'/* 2>/dev/null || true; mkdir -p '$EVAL_DIR'; cd '$REMOTE_DIR';nohup '$REMOTE_DIR/$BINARY' -id=$i -path='$CONFIG_PATH' -et=1 -n=$NUM_SERVERS -t=$THRESHOLD -b=$BATCHSIZE -mode=1 -mcli=$MONGO_CLIENT_POOL -mload='$WORKLOAD' -bcomp=object-specific -indep=$indep -common=$common -log=$LOG_LEVEL -role=0 > '$LOG_DIR/server_${i}_indep_${indep}_common_${common}.log' 2>&1 &"
     done
 
-    echo "  Starting WOC clients..."
+    echo "  Starting EPaxos clients..."
     for i in "${!CLIENT_HOST_IPS[@]}"; do
         ip="${CLIENT_HOST_IPS[$i]}"
         client_id=$((NUM_SERVERS + i))
-        remote_exec "$ip" "pkill -f 'woc.*-path' 2>/dev/null || true; nohup '$REMOTE_DIR/$BINARY' -id=$client_id -path='$CONFIG_PATH' -et=1 -n=$NUM_SERVERS -t=$THRESHOLD -b=$BATCHSIZE -mode=1 -mload='$WORKLOAD' -bcomp=object-specific -indep=$indep -common=$common -pipeline=$PIPELINE_MODE -maxinflight=$MAX_INFLIGHT -log=$LOG_LEVEL -ops=0 -role=1 > '$LOG_DIR/client_${i}_indep_${indep}_common_${common}.log' 2>&1 &"
+        remote_exec "$ip" "pkill -x epaxos 2>/dev/null || true; rm -rf '$EVAL_DIR'/* 2>/dev/null || true; mkdir -p '$EVAL_DIR'; cd '$REMOTE_DIR';PIPELINE_MODE=$PIPELINE_MODE MAX_INFLIGHT=$MAX_INFLIGHT nohup '$REMOTE_DIR/$BINARY' -id=$client_id -path='$CONFIG_PATH' -et=1 -n=$NUM_SERVERS -t=$THRESHOLD -b=$BATCHSIZE -mode=1 -mload='$WORKLOAD' -bcomp=object-specific -indep=$indep -common=$common -log=$LOG_LEVEL -ops=0 -role=1 > '$LOG_DIR/client_${i}_indep_${indep}_common_${common}.log' 2>&1 &"
     done
 }
 
 stop_workload_nodes() {
-    for ip in "${SERVER_IPS[@]}" "${CLIENT_HOST_IPS[@]}"; do
-        remote_exec "$ip" "pkill -TERM -x woc 2>/dev/null || true"
+    for ip in "${CLIENT_HOST_IPS[@]}"; do
+        remote_exec "$ip" "pkill -TERM -x epaxos 2>/dev/null || true"
     done
-    sleep 3
+    sleep 2
+
+    for ip in "${SERVER_IPS[@]}"; do
+        remote_exec "$ip" "pkill -TERM -x epaxos 2>/dev/null || true"
+    done
+
+    for _ in $(seq 1 20); do
+        local running=0
+        for ip in "${SERVER_IPS[@]}" "${CLIENT_HOST_IPS[@]}"; do
+            if remote_exec "$ip" "pgrep -x epaxos >/dev/null 2>&1"; then
+                running=1
+            fi
+        done
+        [ "$running" -eq 0 ] && return 0
+        sleep 1
+    done
+
     for ip in "${SERVER_IPS[@]}" "${CLIENT_HOST_IPS[@]}"; do
-        remote_exec "$ip" "pkill -9 -x woc 2>/dev/null || true"
+        remote_exec "$ip" "pkill -9 -x epaxos 2>/dev/null || true"
     done
 }
 
 cleanup() {
     stop_workload_nodes || true
     for ip in "${SERVER_IPS[@]}"; do
-        remote_exec "$ip" "pkill -f mongod 2>/dev/null || true" || true
+        remote_exec "$ip" "pkill -x mongod 2>/dev/null || true" || true
     done
 }
 

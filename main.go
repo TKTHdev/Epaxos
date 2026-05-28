@@ -1,19 +1,19 @@
 package main
 
 import (
+	"encoding/gob"
+	"epaxos/config"
+	"epaxos/eval"
+	"epaxos/mongodb"
 	"github.com/sirupsen/logrus"
 	"math/rand"
 	"net"
-	"encoding/gob"
 	"net/rpc"
 	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"epaxos/config"
-	"epaxos/eval"
-	"epaxos/mongodb"
 )
 
 var log = logrus.New()
@@ -22,11 +22,12 @@ var epaxosMgr *EPaxosManager
 var activeRPCs atomic.Int64
 var shuttingDown atomic.Bool
 var mongoDbFollower *mongodb.MongoFollower
+
 func init() {
-    gob.Register([][]byte{})
-    gob.Register([]byte{})
-    gob.Register(mongodb.Query{})
-    gob.Register([]mongodb.Query{})
+	gob.Register([][]byte{})
+	gob.Register([]byte{})
+	gob.Register(mongodb.Query{})
+	gob.Register([]mongodb.Query{})
 }
 
 func main() {
@@ -36,10 +37,10 @@ func main() {
 		logLabel = "client"
 	}
 	SetLogger(logLevel, myServerID, production, logLabel)
-	
+
 	log.Infof("EPaxos starting | ServerID=%d | Role=%d | N=%d | F=%d",
 		myServerID, role, numOfServers, threshold)
-	
+
 	if role == 0 {
 		// Server mode
 		runServer()
@@ -52,10 +53,10 @@ func main() {
 func runServer() {
 	// Initialize EPaxos manager
 	epaxosMgr = NewEPaxosManager(myServerID, numOfServers)
-	
+
 	log.Infof("Server %d: EPaxos manager initialized | FastQ=%d | SlowQ=%d",
 		myServerID, fastQuorum, slowQuorum)
-	
+
 	// Schedule crash if configured
 	crashList := prepCrashList()
 	scheduleCrash(crashList)
@@ -63,47 +64,46 @@ func runServer() {
 		log.Infof("Server %d: Crash mode %d | Crash list: %v | Crash time: %d",
 			myServerID, crashMode, crashList, crashTime)
 	}
-	
+
 	// Establish connections to other replicas
 	go func() {
 		time.Sleep(2 * time.Second) // Wait for others to start
 		establishReplicaConnections()
 	}()
-	
+
 	// Initialize MongoDB if needed
 	switch evalType {
 	case PlainMsg:
 		// Nothing to initialize
 	case MongoDB:
-		go mongoDBCleanUp()
 		initMongoDB()
 	}
-	
+
 	// Register RPC service
 	err := rpc.Register(NewEPaxosService())
 	if err != nil {
 		log.Fatalf("RPC Register failed: %v", err)
 	}
-	
+
 	// Start RPC listener
 	serverConfig := config.ParseClusterConfig(numOfServers, configPath)
 	myAddr := serverConfig[myServerID][config.ServerIP] + ":" +
 		serverConfig[myServerID][config.ServerRPCListenerPort]
-	
+
 	listener, err := net.Listen("tcp", myAddr)
 	if err != nil {
 		log.Fatalf("Listen failed: %v", err)
 	}
-	
+
 	log.Infof("Server %d: listening on %s", myServerID, myAddr)
-	
+
 	// Channel to signal Accept loop to stop
 	acceptDone := make(chan struct{})
-	
+
 	// Signal handler
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	
+
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -115,15 +115,15 @@ func runServer() {
 				os.Exit(1)
 			}
 		}()
-		
+
 		<-sigChan
 		log.Infof("Server %d: shutdown signal received", myServerID)
-		
+
 		// Step 1: Stop accepting new connections immediately
 		shuttingDown.Store(true)
 		listener.Close()
 		log.Infof("Server %d: listener closed, no longer accepting connections", myServerID)
-		
+
 		// Step 2: Wait for active RPCs with shorter deadline (5 seconds)
 		deadline := time.Now().Add(5 * time.Second)
 		lastActive := activeRPCs.Load()
@@ -136,15 +136,15 @@ func runServer() {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		
+
 		remaining := activeRPCs.Load()
 		if remaining > 0 {
-			log.Warnf("Server %d: timeout reached with %d RPCs still active - forcibly shutting down", 
+			log.Warnf("Server %d: timeout reached with %d RPCs still active - forcibly shutting down",
 				myServerID, remaining)
 		} else {
 			log.Infof("Server %d: all active RPCs completed", myServerID)
 		}
-		
+
 		// Step 3: Stop continuous execution goroutine
 		log.Infof("Server %d: Stopping execution goroutine...", myServerID)
 		func() {
@@ -157,21 +157,23 @@ func runServer() {
 		}()
 		time.Sleep(3 * time.Second) // Extra safety margin for shutdown ordering
 		log.Infof("Server %d: Execution goroutine stopped", myServerID)
-		
+
 		// Step 4: Save metrics (FINAL SAVE)
 		log.Infof("Server %d: 💾 Saving final metrics...", myServerID)
-		
+
 		// Save server consensus metrics
 		if err := epaxosMgr.SaveServerMetrics(); err != nil {
 			log.Errorf("Server %d: ❌ Failed to save server metrics: %v", myServerID, err)
 		} else {
 			log.Infof("Server %d: ✓ Server consensus metrics saved", myServerID)
 		}
-		
+
 		// Step 4: Brief flush period
 		log.Infof("Server %d: Flushing files to disk...", myServerID)
 		time.Sleep(1 * time.Second)
-		
+
+		cleanupMongoDBFollower()
+
 		// Cleanup connections with timeout protection
 		done := make(chan struct{})
 		go func() {
@@ -183,22 +185,22 @@ func runServer() {
 			}()
 			cleanupConnections()
 		}()
-		
+
 		select {
 		case <-done:
 			log.Infof("Server %d: Connections cleaned up", myServerID)
 		case <-time.After(2 * time.Second):
 			log.Warnf("Server %d: cleanupConnections timeout - proceeding anyway", myServerID)
 		}
-		
+
 		log.Infof("Server %d: 👋 Shutdown complete", myServerID)
-		
+
 		// Signal Accept loop to stop checking for errors
 		close(acceptDone)
-		
+
 		os.Exit(0)
 	}()
-	
+
 	// Accept connections
 	go func() {
 		for {
@@ -212,11 +214,11 @@ func runServer() {
 				log.Errorf("Accept error: %v", err)
 				continue
 			}
-			
+
 			go rpc.ServeConn(conn)
 		}
 	}()
-	
+
 	// Block until shutdown completes
 	<-acceptDone
 }
@@ -264,7 +266,7 @@ func scheduleCrash(crashList []int) {
 	if crashMode == 0 || crashTime <= 0 {
 		return
 	}
-	
+
 	// Check if this server is in the crash list
 	shouldCrash := false
 	for _, id := range crashList {
@@ -273,14 +275,14 @@ func scheduleCrash(crashList []int) {
 			break
 		}
 	}
-	
+
 	if !shouldCrash {
 		return
 	}
-	
-	log.Warnf("[CRASH] Server %d scheduled to crash after %d commits", 
+
+	log.Warnf("[CRASH] Server %d scheduled to crash after %d commits",
 		myServerID, crashTime)
-	
+
 	go func() {
 		// Poll commit index until crashTime reached
 		for {
@@ -289,14 +291,14 @@ func scheduleCrash(crashList []int) {
 			if commitIndex >= crashTime {
 				log.Warnf("[CRASH] Server %d crashing now (commitIndex=%d >= crashTime=%d)",
 					myServerID, commitIndex, crashTime)
-				log.Infof("Server %d: SIMULATED CRASH at commitIndex=%d", 
+				log.Infof("Server %d: SIMULATED CRASH at commitIndex=%d",
 					myServerID, commitIndex)
-				
+
 				// Save metrics before dying (so you can analyze partial data)
 				if epaxosMgr != nil && epaxosMgr.perfM != nil {
 					epaxosMgr.SaveServerMetrics()
 				}
-				
+
 				os.Exit(1) // Non-zero = crash, not clean shutdown
 			}
 			time.Sleep(10 * time.Millisecond)

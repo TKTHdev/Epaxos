@@ -2,15 +2,12 @@ package main
 
 import (
 	"encoding/gob"
-	"net"
-	"net/rpc"
-	"os"
-	"os/signal"
-	"sync"
-	"syscall"
-	"time"
 	"epaxos/config"
 	"epaxos/mongodb"
+	"net"
+	"net/rpc"
+	"sync"
+	"time"
 )
 
 // dialServerRPC creates an optimized RPC connection for server-to-server communication
@@ -19,7 +16,7 @@ func dialServerRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	
+
 	// CRITICAL: Enable TCP_NODELAY for low-latency RPCs
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		if err := tcpConn.SetNoDelay(true); err != nil {
@@ -32,7 +29,7 @@ func dialServerRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 			log.Warnf("Failed to set KeepAlivePeriod: %v", err)
 		}
 	}
-	
+
 	return rpc.NewClient(conn), nil
 }
 
@@ -40,7 +37,7 @@ func dialServerRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 type ServerConnection struct {
 	replicaID int
 	addr      string
-	mu        sync.Mutex   // protects rpcClient during reconnection
+	mu        sync.Mutex // protects rpcClient during reconnection
 	rpcClient *rpc.Client
 }
 
@@ -169,19 +166,16 @@ func initMongoDB() {
 	log.Infof("MongoDB initialization done")
 }
 
-// mongoDBCleanUp cleans up MongoDB connections on shutdown
-func mongoDBCleanUp() {
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-c
-		log.Debugf("clean up MongoDB follower")
-		err := mongoDbFollower.CleanUp()
-		if err != nil {
-			log.Errorf("clean up MongoDB follower failed | err: %v", err)
-			return
-		}
-		log.Infof("clean up MongoDB follower succeeded")
-		os.Exit(1)
-	}()
+// cleanupMongoDBFollower closes MongoDB connections during orderly shutdown.
+func cleanupMongoDBFollower() {
+	if mongoDbFollower == nil {
+		return
+	}
+
+	log.Debugf("clean up MongoDB follower")
+	if err := mongoDbFollower.CleanUp(); err != nil {
+		log.Errorf("clean up MongoDB follower failed | err: %v", err)
+		return
+	}
+	log.Infof("clean up MongoDB follower succeeded")
 }

@@ -6,7 +6,7 @@
 set -euo pipefail
 
 USER="ubuntu"
-SSH_KEY="/home/ubuntu/.ssh/tani.pem"
+SSH_KEY="/home/tkt/.ssh/tani.pem"
 REMOTE_DIR="${REMOTE_DIR:-/home/ubuntu/epaxos}"
 REMOTE_EVAL_DIR="${REMOTE_DIR}/eval"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,18 +14,18 @@ LOCAL_EVAL_DIR="${SCRIPT_DIR}/eval"
 MERGED_DIR="${LOCAL_EVAL_DIR}/merged"
 MERGE_SCRIPT="${SCRIPT_DIR}/merge_eval.py"
 
-# 5-Node Cluster: 2 Strong (c16) + 3 Weak (c4)
+# 5-Node Cluster
 SERVER_IPS=(
-"192.168.73.159"  # tani-hetero-c16-1 (strong)
-"192.168.73.84"   # tani-hetero-c16-2 (strong)
-"192.168.73.69"   # tani-c4-1 (weak)
-"192.168.73.235"  # tani-c4-2 (weak)
-"192.168.73.194"  # tani-c4-3 (weak)
+"192.168.73.93"
+"192.168.73.107"
+"192.168.73.79"
+"192.168.73.183"
+"192.168.73.211"
 )
 
 CLIENT_HOST_IPS=(
-"192.168.73.218"
-"192.168.73.219"
+"192.168.73.11"
+"192.168.73.234"
 )
 
 SERVER_ID_FILTER="0-$((${#SERVER_IPS[@]} - 1))"

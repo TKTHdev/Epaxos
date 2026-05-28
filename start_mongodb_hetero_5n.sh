@@ -17,7 +17,7 @@ fi
 # USER / SSH CONFIG
 # -----------------------------
 USER="ubuntu"
-SSH_KEY="/home/ubuntu/.ssh/tani.pem"
+SSH_KEY="/home/tkt/.ssh/tani.pem"
 
 # -----------------------------
 # REMOTE DIRECTORY SETUP
@@ -54,18 +54,18 @@ ENABLE_PRIORITY="true"
 LATENCY_DEBUG="false"
 SERVER_BATCHING="false"
 
-# 5-Node Cluster: 2 Strong (c16) + 3 Weak (c4)
+# 5-Node Cluster
 SERVER_IPS=(
-"192.168.73.159"  # tani-hetero-c16-1 (strong)
-"192.168.73.84"   # tani-hetero-c16-2 (strong)
-"192.168.73.69"   # tani-c4-1 (weak)
-"192.168.73.235"  # tani-c4-2 (weak)
-"192.168.73.194"  # tani-c4-3 (weak)
+"192.168.73.93"
+"192.168.73.107"
+"192.168.73.79"
+"192.168.73.183"
+"192.168.73.211"
 )
 
 CLIENT_HOST_IPS=(
-"192.168.73.218"
-"192.168.73.219"
+"192.168.73.11"
+"192.168.73.234"
 )
 
 CLIENTS_PER_VM=1
@@ -87,7 +87,8 @@ copy_binary() {
 copy_config() {
     local TARGET_IP=$1
     echo "  Copying config to $TARGET_IP ..."
-    scp -i $SSH_KEY "$CONFIG_PATH" $USER@$TARGET_IP:$REMOTE_DIR/config/
+    ssh -i $SSH_KEY $USER@$TARGET_IP "mkdir -p $REMOTE_DIR/config"
+    scp -i $SSH_KEY "./config/cluster_hetero_5n_2s3w.conf" $USER@$TARGET_IP:$REMOTE_DIR/config/
 }
 
 setup_mongodb() {
@@ -116,7 +117,7 @@ nohup mongod --port $MONGODB_PORT \
     --bind_ip 0.0.0.0 \
     --logpath $REMOTE_DIR/logs/mongod.log \
     --logappend \
-    > $REMOTE_DIR/logs/mongod.out 2>&1 &
+    </dev/null > $REMOTE_DIR/logs/mongod.out 2>&1 &
 
 sleep 2
 echo "MongoDB started on $MONGODB_PORT"

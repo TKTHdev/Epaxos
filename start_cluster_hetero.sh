@@ -88,7 +88,7 @@ copy_config() {
     local TARGET_IP=$1
     echo " Copying config to $TARGET_IP ..."
     ssh -i $SSH_KEY $USER@$TARGET_IP "mkdir -p $REMOTE_DIR/config"
-    scp -i $SSH_KEY "$CONFIG_PATH" $USER@$TARGET_IP:$REMOTE_DIR/config/
+    scp -i $SSH_KEY "./config/cluster_hetero_new.conf" $USER@$TARGET_IP:$REMOTE_DIR/config/
 }
 
 
