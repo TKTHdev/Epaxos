@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/csv"
+	"flag"
 	"fmt"
 	"math/rand"
 	"net"
@@ -9,12 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"strings"
-	
+
 	"epaxos/config"
 	"epaxos/mongodb"
 )
@@ -25,7 +26,6 @@ var (
 	commonObjIDs  [10000]string
 	objIDPoolInit sync.Once
 )
-
 
 func initObjectIDPool(clientID int) {
 	objIDPoolInit.Do(func() {
@@ -48,7 +48,7 @@ func dialClientRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	
+
 	// CRITICAL: Enable TCP_NODELAY for low-latency RPCs
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		if err := tcpConn.SetNoDelay(true); err != nil {
@@ -61,10 +61,9 @@ func dialClientRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 			log.Warnf("Failed to set KeepAlivePeriod: %v", err)
 		}
 	}
-	
+
 	return rpc.NewClient(conn), nil
 }
-
 
 type ChannelLimiter struct {
 	slots    chan struct{}
@@ -222,7 +221,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 			// Fallback for MIXED without HOT ops
 			fmt.Sscanf(reply.PathUsed, "MIXED(FAST:%d,SLOW:%d)", &fastOps, &slowOps)
 		}
-		
+
 		// Update global counters
 		if fastOps > 0 {
 			atomic.AddInt64(&perfM.FastCommits, int64(fastOps))
@@ -234,7 +233,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 			atomic.AddInt64(&perfM.SlowCommits, int64(hotOps))
 			atomic.AddInt64(&perfM.ConflictCommits, int64(hotOps))
 		}
-		
+
 		// Update per-batch metrics
 		for i := 0; i < fastOps && i < batchSize; i++ {
 			perfM.IncFastPath(clockVal)
@@ -247,7 +246,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 		}
 		return
 	}
-	
+
 	// Handle HOT-only batches (e.g., "HOT:10")
 	if len(reply.PathUsed) >= 3 && reply.PathUsed[:3] == "HOT" {
 		var hotOps int
@@ -259,7 +258,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 		}
 		return
 	}
-	
+
 	// Handle simple single-path batches (FAST, SLOW, etc.)
 	switch reply.PathUsed {
 	case "FAST":
@@ -286,13 +285,36 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 // RunClient sends operations to replicas
 func RunClient(clientID int, configPath string, numOps int) {
 	initObjectIDPool(clientID)
-	
-	pipelined := os.Getenv("PIPELINE_MODE") == "true"
-	maxInflight := 4
-	if val := os.Getenv("MAX_INFLIGHT"); val != "" {
-		if n, err := fmt.Sscanf(val, "%d", &maxInflight); err != nil || n != 1 || maxInflight < 1 {
-			maxInflight = 4
+
+	pipelineFlagSet := false
+	maxInflightFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "pipeline":
+			pipelineFlagSet = true
+		case "maxinflight":
+			maxInflightFlagSet = true
 		}
+	})
+
+	pipelined := pipelineMode
+	if !pipelineFlagSet {
+		if val := os.Getenv("PIPELINE_MODE"); val != "" {
+			pipelined = val == "true"
+		}
+	}
+
+	effectiveMaxInflight := maxInflight
+	if !maxInflightFlagSet {
+		if val := os.Getenv("MAX_INFLIGHT"); val != "" {
+			if n, err := fmt.Sscanf(val, "%d", &effectiveMaxInflight); err != nil || n != 1 {
+				effectiveMaxInflight = maxInflight
+			}
+		}
+	}
+	if effectiveMaxInflight < 1 {
+		log.Warnf("Client %d: invalid -maxinflight=%d; using 1", clientID, effectiveMaxInflight)
+		effectiveMaxInflight = 1
 	}
 
 	var shuttingDown atomic.Bool
@@ -300,8 +322,8 @@ func RunClient(clientID int, configPath string, numOps int) {
 	var metricsSaved atomic.Bool
 	var limiter *ChannelLimiter
 	if pipelined {
-		limiter = NewChannelLimiter(maxInflight, clientID)
-		log.Infof("Client %d: PIPELINED mode | max-in-flight=%d", clientID, maxInflight)
+		limiter = NewChannelLimiter(effectiveMaxInflight, clientID)
+		log.Infof("Client %d: PIPELINED mode | max-in-flight=%d", clientID, effectiveMaxInflight)
 	} else {
 		log.Infof("Client %d: SEQUENTIAL mode", clientID)
 	}
@@ -326,12 +348,12 @@ func RunClient(clientID int, configPath string, numOps int) {
 		}
 		clientConns[sid] = c
 		log.Infof("Client %d: connected to server %d at %s [TCP_NODELAY enabled]", clientID, sid, addr)
-		
+
 		// FAIRNESS: Pre-warm connection with ping (eliminates first-request TCP handshake cost, like CORA)
 		pingArgs := &ClientArgs{
 			ClientID:    clientID,
 			ClientClock: 0,
-			CmdType:     READ,  // Use READ for ping (no-op)
+			CmdType:     READ, // Use READ for ping (no-op)
 			IsMixed:     false,
 		}
 		pingReply := &ClientReply{}

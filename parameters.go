@@ -40,9 +40,9 @@ const (
 
 var numOps int
 var numOfServers int
-var threshold int           // F (failures tolerated)
-var fastQuorum int          // Remote PreAcceptOK replies needed for fast path commit
-var slowQuorum int          // Remote AcceptOK replies needed for slow path commit
+var threshold int               // F (failures tolerated)
+var fastQuorum int              // Remote PreAcceptOK replies needed for fast path commit
+var slowQuorum int              // Remote AcceptOK replies needed for slow path commit
 var thriftyPreAcceptContact int // F + ⌊(F+1)/2⌋ (PreAccept contacts in thrifty mode)
 var thriftyAcceptContact int    // F + 1 (Accept contacts in thrifty mode)
 var myServerID int
@@ -66,6 +66,8 @@ var batchComposition string // "mixed" | "object-specific" | "single_obj"
 
 // Max-in-flight control (for CORA-style pipelined execution)
 var useFixedInflight bool // If true, use fixed max-in-flight; if false, use adaptive limiter
+var pipelineMode bool
+var maxInflight int
 
 // MongoDB parameters
 var mongoLoadType string
@@ -107,6 +109,8 @@ func loadCommandLineInputs() {
 	// Max-in-flight control (CORA-style closed-loop execution)
 	flag.BoolVar(&useFixedInflight, "fixed-inflight", false,
 		"Use fixed max-in-flight (CORA closed-loop model) instead of adaptive limiter")
+	flag.BoolVar(&pipelineMode, "pipeline", true, "enable pipelined client execution")
+	flag.IntVar(&maxInflight, "maxinflight", 4, "maximum in-flight client batches")
 
 	// MongoDB parameters
 	flag.StringVar(&mongoLoadType, "mload", "a", "mongodb workload")
