@@ -199,7 +199,10 @@ def merge_client_csvs(
                 try:
                     int(label)
                     lat = _parse_float(_cell(row, 1))
-                    if lat is not None and lat > 0:
+                    fast_ops = _parse_int(_cell(row, 3)) or 0
+                    slow_ops = _parse_int(_cell(row, 4)) or 0
+                    error_ops = _parse_int(_cell(row, 6)) or 0
+                    if lat is not None and lat > 0 and (fast_ops + slow_ops > 0 or error_ops == 0):
                         all_latencies.append(lat)
                     continue
                 except ValueError:
@@ -267,7 +270,7 @@ def merge_client_csvs(
     avg_fast_lat = sum(fast_latencies) / len(fast_latencies) if fast_latencies else 0.0
     avg_slow_lat = sum(slow_latencies) / len(slow_latencies) if slow_latencies else 0.0
 
-    total_ops = total_fast + total_slow + total_conflict
+    total_ops = total_fast + total_slow
     fast_ratio = (total_fast / total_ops) if total_ops > 0 else 0.0
     slow_ratio = (total_slow / total_ops) if total_ops > 0 else 0.0
 
@@ -288,6 +291,7 @@ def merge_client_csvs(
         writer.writerow(["TOTAL_CONFLICT_COMMITS", total_conflict, ""])
         writer.writerow(["TOTAL_TIMEOUT_COMMITS", total_timeout, ""])
         writer.writerow(["TOTAL_NETWORK_ERRORS", total_network_errors, ""])
+        writer.writerow(["TOTAL_ERROR_COMMITS", total_timeout + total_network_errors, ""])
 
     print(f"\nMerged CSV written to: {output_path}")
     print(f"  Clients merged: {merged_clients}/{len(client_dirs)}")
@@ -368,7 +372,10 @@ def merge_server_csvs(
                 try:
                     int(label)
                     lat = _parse_float(_cell(row, 1))
-                    if lat is not None and lat > 0:
+                    fast_ops = _parse_int(_cell(row, 3)) or 0
+                    slow_ops = _parse_int(_cell(row, 4)) or 0
+                    error_ops = _parse_int(_cell(row, 6)) or 0
+                    if lat is not None and lat > 0 and (fast_ops + slow_ops > 0 or error_ops == 0):
                         all_latencies.append(lat)
                     continue
                 except ValueError:
@@ -435,7 +442,7 @@ def merge_server_csvs(
     avg_fast_lat = sum(fast_latencies) / len(fast_latencies) if fast_latencies else 0.0
     avg_slow_lat = sum(slow_latencies) / len(slow_latencies) if slow_latencies else 0.0
 
-    total_ops = total_fast + total_slow + total_conflict
+    total_ops = total_fast + total_slow
     fast_ratio = (total_fast / total_ops) if total_ops > 0 else 0.0
     slow_ratio = (total_slow / total_ops) if total_ops > 0 else 0.0
 
@@ -455,6 +462,7 @@ def merge_server_csvs(
         writer.writerow(["TOTAL_SLOW_COMMITS", total_slow, f"{slow_ratio * 100:.1f}%"])
         writer.writerow(["TOTAL_CONFLICT_COMMITS", total_conflict, ""])
         writer.writerow(["TOTAL_NETWORK_ERRORS", total_network_errors, ""])
+        writer.writerow(["TOTAL_ERROR_COMMITS", total_network_errors, ""])
 
     print(f"\nMerged server CSV written to: {output_path}")
     print(f"  Servers merged: {merged_servers}/{len(server_dirs)}")

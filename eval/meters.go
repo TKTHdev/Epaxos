@@ -20,6 +20,7 @@ type BatchMetrics struct {
 	FastPathCount int
 	SlowPathCount int
 	ConflictCount int
+	ErrorCount    int
 }
 
 type PerfMeter struct {
@@ -28,7 +29,7 @@ type PerfMeter struct {
 	sampleInterval    prioClock
 	lastPClock        prioClock
 	fileName          string
-	meters            sync.Map 
+	meters            sync.Map
 	FastCommits       int64
 	SlowCommits       int64
 	ConflictCommits   int64
@@ -60,7 +61,6 @@ func (m *PerfMeter) Init(interval, batchSize int, fileName string) {
 	// sync.Map needs no Init — matches CORA
 }
 
-
 func (m *PerfMeter) RecordStarter(globalClock int) {
 	m.meters.Store(globalClock, &RecordInstance{
 		StartTime:   time.Now(),
@@ -78,7 +78,6 @@ func (m *PerfMeter) RecordFinisher(globalClock int) error {
 	rec.TimeElapsed = float64(time.Since(rec.StartTime).Microseconds()) / 1000.0
 	return nil
 }
-
 
 func (m *PerfMeter) IncFastPath(globalClock int) {
 	if val, ok := m.meters.Load(globalClock); ok {
@@ -98,9 +97,14 @@ func (m *PerfMeter) IncConflict(globalClock int) {
 	}
 }
 
+func (m *PerfMeter) IncError(globalClock int) {
+	if val, ok := m.meters.Load(globalClock); ok {
+		val.(*RecordInstance).Metrics.ErrorCount++
+	}
+}
 
-func (pm *PerfMeter) RecordFastCommit()  { atomic.AddInt64(&pm.FastCommits, 1) }
-func (pm *PerfMeter) RecordSlowCommit()  { atomic.AddInt64(&pm.SlowCommits, 1) }
+func (pm *PerfMeter) RecordFastCommit() { atomic.AddInt64(&pm.FastCommits, 1) }
+func (pm *PerfMeter) RecordSlowCommit() { atomic.AddInt64(&pm.SlowCommits, 1) }
 
 func (pm *PerfMeter) AddFastCommits(n int) {
 	if n > 0 {
@@ -115,6 +119,16 @@ func (pm *PerfMeter) AddSlowCommits(n int) {
 func (pm *PerfMeter) AddConflictCommits(n int) {
 	if n > 0 {
 		atomic.AddInt64(&pm.ConflictCommits, int64(n))
+	}
+}
+func (pm *PerfMeter) AddNetworkErrors(n int) {
+	if n > 0 {
+		atomic.AddInt64(&pm.NetworkErrors, int64(n))
+	}
+}
+func (pm *PerfMeter) AddTimeoutCommits(n int) {
+	if n > 0 {
+		atomic.AddInt64(&pm.TimeoutCommits, int64(n))
 	}
 }
 
@@ -135,8 +149,6 @@ func (m *PerfMeter) RecordSlowPathLatency(latencyMs float64) {
 	atomic.AddInt64(&m.slowPathLatencySum, int64(latencyMs*1000))
 	atomic.AddInt64(&m.slowPathCount, 1)
 }
-
-
 
 func (m *PerfMeter) SaveToFile() error {
 	var folderName string
@@ -181,7 +193,7 @@ func (m *PerfMeter) SaveToFile() error {
 
 	if err := writer.Write([]string{
 		"pclock", "latency (ms) per batch", "throughput (Tx/sec)",
-		"fast path ops", "slow path ops", "conflict ops",
+		"fast path ops", "slow path ops", "conflict ops", "error ops",
 	}); err != nil {
 		return err
 	}
@@ -189,8 +201,11 @@ func (m *PerfMeter) SaveToFile() error {
 	// ── Per-batch data rows ──────────────────────────────────────────────────
 	counter := 0
 	var latSum, tptSum float64
-	var fastSum, slowSum, conflictSum int
+	var fastSum, slowSum, conflictSum, errorSum int
 	var latencies, fastPathLatencies, slowPathLatencies []float64
+	var earliestStart time.Time
+	var latestEnd time.Time
+	haveWallClockWindow := false
 
 	for _, key := range keys {
 		val, ok := m.meters.Load(key)
@@ -202,20 +217,38 @@ func (m *PerfMeter) SaveToFile() error {
 			continue
 		}
 
-		latSum += rec.TimeElapsed
-		counter++
-		latencies = append(latencies, rec.TimeElapsed)
+		successOps := rec.Metrics.FastPathCount + rec.Metrics.SlowPathCount
 		fastSum += rec.Metrics.FastPathCount
 		slowSum += rec.Metrics.SlowPathCount
 		conflictSum += rec.Metrics.ConflictCount
+		errorSum += rec.Metrics.ErrorCount
 
-		tpt := (float64(m.batchSize) / rec.TimeElapsed) * 1000
+		tpt := (float64(successOps) / rec.TimeElapsed) * 1000
 		tptSum += tpt
 
-		if rec.Metrics.SlowPathCount > 0 || rec.Metrics.ConflictCount > 0 {
-			slowPathLatencies = append(slowPathLatencies, rec.TimeElapsed)
-		} else if rec.Metrics.FastPathCount > 0 {
-			fastPathLatencies = append(fastPathLatencies, rec.TimeElapsed)
+		if successOps > 0 {
+			latSum += rec.TimeElapsed
+			counter++
+			latencies = append(latencies, rec.TimeElapsed)
+			endTime := rec.StartTime.Add(time.Duration(rec.TimeElapsed * float64(time.Millisecond)))
+			if !haveWallClockWindow {
+				earliestStart = rec.StartTime
+				latestEnd = endTime
+				haveWallClockWindow = true
+			} else {
+				if rec.StartTime.Before(earliestStart) {
+					earliestStart = rec.StartTime
+				}
+				if endTime.After(latestEnd) {
+					latestEnd = endTime
+				}
+			}
+
+			if rec.Metrics.SlowPathCount > 0 || rec.Metrics.ConflictCount > 0 {
+				slowPathLatencies = append(slowPathLatencies, rec.TimeElapsed)
+			} else if rec.Metrics.FastPathCount > 0 {
+				fastPathLatencies = append(fastPathLatencies, rec.TimeElapsed)
+			}
 		}
 
 		if err := writer.Write([]string{
@@ -225,18 +258,20 @@ func (m *PerfMeter) SaveToFile() error {
 			strconv.Itoa(rec.Metrics.FastPathCount),
 			strconv.Itoa(rec.Metrics.SlowPathCount),
 			strconv.Itoa(rec.Metrics.ConflictCount),
+			strconv.Itoa(rec.Metrics.ErrorCount),
 		}); err != nil {
 			return err
 		}
 	}
 
 	if counter == 0 {
-		_ = writer.Write([]string{"NO_DATA", "", "", "", "", ""})
+		_ = writer.Write([]string{"NO_DATA", "", "", "", "", "", ""})
 		if err := writer.Write([]string{
 			"GLOBAL_TOTALS", "", "",
 			strconv.FormatInt(m.FastCommits, 10) + " ops",
 			strconv.FormatInt(m.SlowCommits, 10) + " ops",
 			strconv.FormatInt(m.ConflictCommits, 10) + " ops",
+			strconv.FormatInt(m.NetworkErrors+m.TimeoutCommits, 10) + " ops",
 		}); err != nil {
 			return err
 		}
@@ -249,21 +284,16 @@ func (m *PerfMeter) SaveToFile() error {
 	avgLatency := latSum / float64(counter)
 	avgLatencyPerTx := avgLatency / float64(m.batchSize)
 
-	firstVal, _ := m.meters.Load(keys[0])
-	lastVal, _ := m.meters.Load(keys[len(keys)-1])
-	firstBatch := firstVal.(*RecordInstance)
-	lastBatch := lastVal.(*RecordInstance)
-	lastEndTime := lastBatch.StartTime.Add(
-		time.Duration(lastBatch.TimeElapsed) * time.Millisecond)
-	wallClockSecs := lastEndTime.Sub(firstBatch.StartTime).Seconds()
+	wallClockSecs := latestEnd.Sub(earliestStart).Seconds()
 	var actualThroughput float64
-	if wallClockSecs > 0 {
-		actualThroughput = float64(m.batchSize*counter) / wallClockSecs
+	if haveWallClockWindow && wallClockSecs > 0 {
+		actualThroughput = float64(fastSum+slowSum) / wallClockSecs
 	}
 
 	avgFast := float64(fastSum) / float64(counter)
 	avgSlow := float64(slowSum) / float64(counter)
 	avgConflict := float64(conflictSum) / float64(counter)
+	avgError := float64(errorSum) / float64(counter)
 
 	sort.Float64s(latencies)
 	p50 := latencies[len(latencies)*50/100]
@@ -292,35 +322,36 @@ func (m *PerfMeter) SaveToFile() error {
 			strconv.FormatFloat(actualThroughput, 'f', 3, 64) + " Tx/sec",
 			strconv.FormatFloat(avgFast, 'f', 3, 64),
 			strconv.FormatFloat(avgSlow, 'f', 3, 64),
-			strconv.FormatFloat(avgConflict, 'f', 3, 64)},
+			strconv.FormatFloat(avgConflict, 'f', 3, 64),
+			strconv.FormatFloat(avgError, 'f', 3, 64)},
 
 		{"THROUGHPUT", "",
 			strconv.FormatFloat(actualThroughput, 'f', 3, 64) + " Tx/sec",
-			"", "", ""},
+			"", "", "", ""},
 
 		{"P50_LATENCY",
 			strconv.FormatFloat(p50, 'f', 0, 64) + " ms",
-			"", "", "", ""},
+			"", "", "", "", ""},
 		{"P95_LATENCY",
 			strconv.FormatFloat(p95, 'f', 0, 64) + " ms",
-			"", "", "", ""},
+			"", "", "", "", ""},
 		{"P99_LATENCY",
 			strconv.FormatFloat(p99, 'f', 0, 64) + " ms",
-			"", "", "", ""},
+			"", "", "", "", ""},
 
 		{"AVG_LATENCY_PER_TX",
 			strconv.FormatFloat(avgLatencyPerTx, 'f', 3, 64) + " ms/Tx",
-			"", "", "", ""},
+			"", "", "", "", ""},
 	}
 
 	if len(fastPathLatencies) > 0 {
 		rows = append(rows,
 			[]string{"AVG_FAST_PATH_LATENCY",
 				strconv.FormatFloat(avgFastPathLatency, 'f', 3, 64) + " ms",
-				"", strconv.Itoa(len(fastPathLatencies)) + " batches", "", ""},
+				"", strconv.Itoa(len(fastPathLatencies)) + " batches", "", "", ""},
 			[]string{"AVG_FAST_PATH_LATENCY_PER_TX",
 				strconv.FormatFloat(avgFastPathLatency/float64(m.batchSize), 'f', 3, 64) + " ms/Tx",
-				"", "", "", ""},
+				"", "", "", "", ""},
 		)
 	}
 
@@ -328,10 +359,10 @@ func (m *PerfMeter) SaveToFile() error {
 		rows = append(rows,
 			[]string{"AVG_SLOW_PATH_LATENCY",
 				strconv.FormatFloat(avgSlowPathLatency, 'f', 3, 64) + " ms",
-				"", "", strconv.Itoa(len(slowPathLatencies)) + " batches", ""},
+				"", "", strconv.Itoa(len(slowPathLatencies)) + " batches", "", ""},
 			[]string{"AVG_SLOW_PATH_LATENCY_PER_TX",
 				strconv.FormatFloat(avgSlowPathLatency/float64(m.batchSize), 'f', 3, 64) + " ms/Tx",
-				"", "", "", ""},
+				"", "", "", "", ""},
 		)
 	}
 
@@ -340,6 +371,7 @@ func (m *PerfMeter) SaveToFile() error {
 		strconv.FormatInt(m.FastCommits, 10) + " ops",
 		strconv.FormatInt(m.SlowCommits, 10) + " ops",
 		strconv.FormatInt(m.ConflictCommits, 10) + " ops",
+		strconv.FormatInt(m.NetworkErrors+m.TimeoutCommits, 10) + " ops",
 	})
 
 	rows = append(rows,
@@ -355,6 +387,8 @@ func (m *PerfMeter) SaveToFile() error {
 			strconv.FormatInt(m.TimeoutCommits, 10), "ops", "", "", ""},
 		[]string{"TOTAL_NETWORK_ERRORS",
 			strconv.FormatInt(m.NetworkErrors, 10), "ops", "", "", ""},
+		[]string{"TOTAL_ERROR_COMMITS",
+			strconv.FormatInt(m.NetworkErrors+m.TimeoutCommits, 10), "ops", "", "", ""},
 	)
 
 	for _, row := range rows {
@@ -365,4 +399,3 @@ func (m *PerfMeter) SaveToFile() error {
 
 	return nil
 }
-
