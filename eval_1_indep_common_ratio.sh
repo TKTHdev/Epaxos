@@ -10,8 +10,9 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-USER="ubuntu"
-SSH_KEY="/home/tkt/.ssh/tani.pem"
+SSH_USER="${SSH_USER:-ubuntu}"
+SSH_KEY="${SSH_KEY:-${HOME}/.ssh/tani.pem}"
+CONTROLLER="${CONTROLLER:-auto}"
 REMOTE_DIR="/home/ubuntu/epaxos"
 BINARY="epaxos"
 CONFIG_PATH="${REMOTE_DIR}/config/cluster_hetero_5n_2s3w.conf"
@@ -46,7 +47,60 @@ CLIENT_HOST_IPS=(
 )
 
 WORKLOAD="a"
-SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10)
+
+# Bastion: cora-c32-1 (internal 192.168.73.93 / public 134.87.11.79).
+BASTION_PUBLIC_IP="134.87.11.79"
+BASTION_INTERNAL_IP="192.168.73.93"
+
+detect_controller_mode() {
+    case "$CONTROLLER" in
+        laptop|bastion)
+            echo "$CONTROLLER"
+            ;;
+        auto)
+            local ips
+            ips="$(hostname -I 2>/dev/null || true)"
+            if [[ " ${ips} " == *" ${BASTION_INTERNAL_IP} "* ]]; then
+                echo "bastion"
+            else
+                echo "laptop"
+            fi
+            ;;
+        *)
+            echo "ERROR: CONTROLLER must be auto, laptop, or bastion (got: $CONTROLLER)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+CONTROLLER_MODE="$(detect_controller_mode)"
+
+if [ ! -f "$SSH_KEY" ]; then
+    echo "ERROR: SSH key not found: $SSH_KEY" >&2
+    echo "Set SSH_KEY=/path/to/key if it is stored elsewhere." >&2
+    exit 1
+fi
+
+SSH_BASE_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+PROXY_CMD="ssh -i '$SSH_KEY' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -W %h:%p ${SSH_USER}@${BASTION_PUBLIC_IP}"
+
+ssh_opts_for() {
+    local host=$1
+    SSH_OPTS=("${SSH_BASE_OPTS[@]}")
+    SSH_IS_LOCAL=false
+
+    if [ "$CONTROLLER_MODE" = "bastion" ] && [ "$host" = "$BASTION_INTERNAL_IP" ]; then
+        SSH_IS_LOCAL=true
+        SSH_TARGET="localhost"
+    elif [ "$CONTROLLER_MODE" = "bastion" ]; then
+        SSH_TARGET="$host"
+    elif [ "$host" = "$BASTION_INTERNAL_IP" ]; then
+        SSH_TARGET="$BASTION_PUBLIC_IP"
+    else
+        SSH_OPTS+=(-o "ProxyCommand=$PROXY_CMD")
+        SSH_TARGET="$host"
+    fi
+}
 
 mkdir -p "$RUN_DIR"
 
@@ -65,6 +119,9 @@ TEST_CASES=(
 echo "=============================================="
 echo "EVAL 1: Independent vs Common Ratio"
 echo "=============================================="
+echo "Controller: ${CONTROLLER_MODE}"
+echo "SSH user:   ${SSH_USER}"
+echo "SSH key:    ${SSH_KEY}"
 echo "Test cases: ${#TEST_CASES[@]}"
 echo "Runtime per test: ${RUNTIME}s"
 echo ""
@@ -72,7 +129,46 @@ echo ""
 remote_exec() {
     local host=$1
     shift
-    ssh "${SSH_OPTS[@]}" "$USER@$host" "$*"
+    ssh_opts_for "$host"
+    if [ "$SSH_IS_LOCAL" = true ]; then
+        bash -lc "$*"
+    else
+        ssh "${SSH_OPTS[@]}" "$SSH_USER@$SSH_TARGET" "$*"
+    fi
+}
+
+copy_file_to_host() {
+    local src=$1
+    local host=$2
+    local dest_dir=$3
+
+    ssh_opts_for "$host"
+    if [ "$SSH_IS_LOCAL" = true ]; then
+        mkdir -p "$dest_dir"
+        local src_abs
+        local dest_abs
+        src_abs="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
+        dest_abs="$(cd "$dest_dir" && pwd -P)/$(basename "$src")"
+        if [ "$src_abs" != "$dest_abs" ]; then
+            cp "$src" "$dest_abs"
+        fi
+    else
+        scp "${SSH_OPTS[@]}" "$src" "$SSH_USER@$SSH_TARGET:$dest_dir/" 2>/dev/null
+    fi
+}
+
+copy_path_from_host() {
+    local host=$1
+    local remote_path=$2
+    local local_dir=$3
+
+    mkdir -p "$local_dir"
+    ssh_opts_for "$host"
+    if [ "$SSH_IS_LOCAL" = true ]; then
+        cp -r "$remote_path" "$local_dir/" 2>/dev/null || true
+    else
+        scp -q "${SSH_OPTS[@]}" -r "$SSH_USER@$SSH_TARGET:${remote_path}/" "$local_dir/" 2>/dev/null || true
+    fi
 }
 
 create_remote_dirs() {
@@ -134,7 +230,9 @@ build_and_distribute() {
     
     echo "  Distributing to all nodes..."
     for ip in "${SERVER_IPS[@]}" "${CLIENT_HOST_IPS[@]}"; do
-        scp "${SSH_OPTS[@]}" "$BINARY" "$USER@$ip:$REMOTE_DIR/" 2>/dev/null &
+        (
+            copy_file_to_host "$BINARY" "$ip" "$REMOTE_DIR"
+        ) &
     done
     wait
     echo "  ✓ Distribution complete"
@@ -151,10 +249,8 @@ archive_case() {
     for host in "$@"; do
         local node_dir="${case_dir}/node_${idx}"
         mkdir -p "$node_dir"
-        scp -q -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" -r \
-            "$USER@$host:${EVAL_DIR}/" "$node_dir/" 2>/dev/null || true
-        scp -q -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" -r \
-            "$USER@$host:${LOG_DIR}/" "$node_dir/" 2>/dev/null || true
+        copy_path_from_host "$host" "$EVAL_DIR" "$node_dir"
+        copy_path_from_host "$host" "$LOG_DIR" "$node_dir"
         idx=$((idx + 1))
     done
 }

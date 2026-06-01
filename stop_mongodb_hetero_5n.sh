@@ -77,14 +77,14 @@ kill_on_node() {
     echo "→ Stopping ${type} on ${ip}"
 
     ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
-        "$USER@$ip" "pkill -TERM -x ${BINARY_NAME} 2>/dev/null; pkill -TERM -x mongod 2>/dev/null" || true
+        "$USER@$ip" "pkill -TERM -x ${BINARY_NAME} 2>/dev/null" || true
 
     echo "  Waiting up to ${grace_seconds}s for graceful shutdown..."
     local count=0
     local elapsed=0
     while [ "$elapsed" -lt "$grace_seconds" ]; do
         count=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
-            "$USER@$ip" "(pgrep -x ${BINARY_NAME} 2>/dev/null; pgrep -x mongod 2>/dev/null) | wc -l" || echo 0)
+            "$USER@$ip" "pgrep -x ${BINARY_NAME} 2>/dev/null | wc -l" || echo 0)
         count=$(echo "$count" | tr -d ' \n')
         if [ "$count" -eq 0 ]; then
             break
@@ -96,15 +96,12 @@ kill_on_node() {
     if [ "$count" -gt 0 ]; then
         echo "  Still running -> Killing $count process(es) on $ip"
         ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
-            "$USER@$ip" "pkill -9 -x ${BINARY_NAME} 2>/dev/null; pkill -9 -x mongod 2>/dev/null" || true
+            "$USER@$ip" "pkill -9 -x ${BINARY_NAME} 2>/dev/null" || true
         sleep 1
     fi
 
-    ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
-        "$USER@$ip" "rm -f '$REMOTE_DIR/mongodb_data/mongod.lock' '$REMOTE_DIR/mongodb_data/WiredTiger.lock' 2>/dev/null || true" || true
-
     count=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
-        "$USER@$ip" "(pgrep -x ${BINARY_NAME} 2>/dev/null; pgrep -x mongod 2>/dev/null) | wc -l" || echo 0)
+        "$USER@$ip" "pgrep -x ${BINARY_NAME} 2>/dev/null | wc -l" || echo 0)
     count=$(echo "$count" | tr -d ' \n')
 
     if [ "$count" -eq 0 ]; then
@@ -112,6 +109,14 @@ kill_on_node() {
     else
         echo "  WARNING: $count process(es) still active on ${ip}"
     fi
+}
+
+stop_mongodb_nodes() {
+    for ip in "${SERVER_IPS[@]}"; do
+        echo "→ Stopping MongoDB on ${ip}"
+        ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i "$SSH_KEY" \
+            "$USER@$ip" "pkill -TERM -x mongod 2>/dev/null || true; sleep 2; pkill -9 -x mongod 2>/dev/null || true; rm -f '$REMOTE_DIR/mongodb_data/mongod.lock' '$REMOTE_DIR/mongodb_data/WiredTiger.lock' 2>/dev/null || true" || true
+    done
 }
 
 echo "=================================================="
@@ -207,11 +212,10 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo " STEP 5: Merging client CSVs locally"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ -f "${MERGE_SCRIPT}" ]; then
-    python3 "${MERGE_SCRIPT}" "${LOCAL_EVAL_DIR}" "${MERGED_DIR}/" --ids "${CLIENT_ID_FILTER}"
-    if [ $? -eq 0 ]; then
+    if python3 "${MERGE_SCRIPT}" "${LOCAL_EVAL_DIR}" "${MERGED_DIR}/" --ids "${CLIENT_ID_FILTER}"; then
         echo " ✓ Merged client CSV written to: ${MERGED_DIR}/merged_epaxos_clients_*.csv"
     else
-        echo " ✗ Error merging client CSVs"
+        echo " WARNING: Error merging client CSVs"
     fi
 else
     echo " ✗ merge_eval.py not found at ${MERGE_SCRIPT}"
@@ -222,15 +226,20 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo " STEP 6: Merging server CSVs locally"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ -f "${MERGE_SCRIPT}" ]; then
-    python3 "${MERGE_SCRIPT}" "${LOCAL_EVAL_DIR}" "${MERGED_DIR}/" --servers --ids "${SERVER_ID_FILTER}"
-    if [ $? -eq 0 ]; then
+    if python3 "${MERGE_SCRIPT}" "${LOCAL_EVAL_DIR}" "${MERGED_DIR}/" --servers --ids "${SERVER_ID_FILTER}"; then
         echo " ✓ Merged server CSV written to: ${MERGED_DIR}/merged_epaxos_servers_*.csv"
     else
-        echo " ✗ Error merging server CSVs"
+        echo " WARNING: Error merging server CSVs"
     fi
 else
     echo " ✗ merge_eval.py not found at ${MERGE_SCRIPT}"
 fi
+
+echo ""
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo " STEP 7: Stopping MongoDB"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+stop_mongodb_nodes
 
 echo ""
 echo "✓ Cluster stopped and results collected."
