@@ -9,12 +9,12 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"strings"
-	
+
 	"epaxos/config"
 	"epaxos/mongodb"
 )
@@ -25,7 +25,6 @@ var (
 	commonObjIDs  [10000]string
 	objIDPoolInit sync.Once
 )
-
 
 func initObjectIDPool(clientID int) {
 	objIDPoolInit.Do(func() {
@@ -48,7 +47,7 @@ func dialClientRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	
+
 	// CRITICAL: Enable TCP_NODELAY for low-latency RPCs
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		if err := tcpConn.SetNoDelay(true); err != nil {
@@ -61,10 +60,9 @@ func dialClientRPC(address string, timeout time.Duration) (*rpc.Client, error) {
 			log.Warnf("Failed to set KeepAlivePeriod: %v", err)
 		}
 	}
-	
+
 	return rpc.NewClient(conn), nil
 }
-
 
 type ChannelLimiter struct {
 	slots    chan struct{}
@@ -222,7 +220,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 			// Fallback for MIXED without HOT ops
 			fmt.Sscanf(reply.PathUsed, "MIXED(FAST:%d,SLOW:%d)", &fastOps, &slowOps)
 		}
-		
+
 		// Update global counters
 		if fastOps > 0 {
 			atomic.AddInt64(&perfM.FastCommits, int64(fastOps))
@@ -234,7 +232,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 			atomic.AddInt64(&perfM.SlowCommits, int64(hotOps))
 			atomic.AddInt64(&perfM.ConflictCommits, int64(hotOps))
 		}
-		
+
 		// Update per-batch metrics
 		for i := 0; i < fastOps && i < batchSize; i++ {
 			perfM.IncFastPath(clockVal)
@@ -247,7 +245,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 		}
 		return
 	}
-	
+
 	// Handle HOT-only batches (e.g., "HOT:10")
 	if len(reply.PathUsed) >= 3 && reply.PathUsed[:3] == "HOT" {
 		var hotOps int
@@ -259,7 +257,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 		}
 		return
 	}
-	
+
 	// Handle simple single-path batches (FAST, SLOW, etc.)
 	switch reply.PathUsed {
 	case "FAST":
@@ -286,7 +284,7 @@ func recordBatchMetrics(reply *ClientReply, clockVal int, batchSize int) {
 // RunClient sends operations to replicas
 func RunClient(clientID int, configPath string, numOps int) {
 	initObjectIDPool(clientID)
-	
+
 	pipelined := os.Getenv("PIPELINE_MODE") == "true"
 	maxInflight := 4
 	if val := os.Getenv("MAX_INFLIGHT"); val != "" {
@@ -326,12 +324,12 @@ func RunClient(clientID int, configPath string, numOps int) {
 		}
 		clientConns[sid] = c
 		log.Infof("Client %d: connected to server %d at %s [TCP_NODELAY enabled]", clientID, sid, addr)
-		
+
 		// FAIRNESS: Pre-warm connection with ping (eliminates first-request TCP handshake cost, like CORA)
 		pingArgs := &ClientArgs{
 			ClientID:    clientID,
 			ClientClock: 0,
-			CmdType:     READ,  // Use READ for ping (no-op)
+			CmdType:     READ, // Use READ for ping (no-op)
 			IsMixed:     false,
 		}
 		pingReply := &ClientReply{}
@@ -611,16 +609,23 @@ func RunClient(clientID int, configPath string, numOps int) {
 
 				select {
 				case err := <-done:
+					perfM.RecordFinisher(clockVal)
 					if err != nil {
 						log.Warnf("[Client %d] RPC error server=%d: %v", clientID, serverID, err)
-						atomic.AddInt64(&perfM.NetworkErrors, int64(bs))
+						perfM.AddNetworkErrors(bs)
+						for b := 0; b < bs; b++ {
+							perfM.IncError(clockVal)
+						}
 						RecordBatch(bs, 0, "", true)
 					} else {
-						perfM.RecordFinisher(clockVal)
 						recordBatchMetrics(reply, clockVal, bs)
 					}
 				case <-time.After(15 * time.Second):
-					atomic.AddInt64(&perfM.TimeoutCommits, int64(bs))
+					perfM.RecordFinisher(clockVal)
+					perfM.AddTimeoutCommits(bs)
+					for b := 0; b < bs; b++ {
+						perfM.IncError(clockVal)
+					}
 					RecordBatch(bs, 0, "", true)
 					log.Warnf("[Client %d] RPC TIMEOUT (15s) batch=%d server=%d", clientID, clockVal, serverID)
 				}
@@ -647,7 +652,10 @@ func RunClient(clientID int, configPath string, numOps int) {
 			stack <- struct{}{}
 
 			if err != nil {
-				atomic.AddInt64(&perfM.NetworkErrors, int64(currentBatch))
+				perfM.AddNetworkErrors(currentBatch)
+				for b := 0; b < currentBatch; b++ {
+					perfM.IncError(CClock)
+				}
 				RecordBatch(currentBatch, 0, "", true)
 			} else {
 				recordBatchMetrics(reply, CClock, currentBatch)
